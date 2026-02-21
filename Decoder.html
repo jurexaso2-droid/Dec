@@ -1,0 +1,319 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Universal Decoder (Python & Cipher)</title>
+    <style>
+        :root {
+            --bg: #0d1117;
+            --surface: #161b22;
+            --border: #30363d;
+            --accent: #58a6ff;
+            --text: #c9d1d9;
+            --success: #238636;
+        }
+        body {
+            background-color: var(--bg);
+            color: var(--text);
+            font-family: 'Consolas', 'Monaco', monospace;
+            display: flex;
+            flex-direction: column;
+            align-items: center;
+            padding: 20px;
+            margin: 0;
+            min-height: 100vh;
+        }
+        .container {
+            width: 100%;
+            max-width: 800px;
+            background: var(--surface);
+            border: 1px solid var(--border);
+            border-radius: 6px;
+            padding: 20px;
+            box-shadow: 0 4px 12px rgba(0,0,0,0.5);
+        }
+        h2 {
+            margin-top: 0;
+            color: var(--accent);
+            border-bottom: 1px solid var(--border);
+            padding-bottom: 10px;
+        }
+        label {
+            display: block;
+            margin: 15px 0 5px;
+            font-weight: bold;
+            color: #8b949e;
+        }
+        textarea {
+            width: 100%;
+            height: 150px;
+            background: #0d1117;
+            border: 1px solid var(--border);
+            color: #e6edf3;
+            padding: 10px;
+            font-family: inherit;
+            font-size: 12px;
+            border-radius: 4px;
+            resize: vertical;
+            box-sizing: border-box;
+        }
+        textarea:focus {
+            outline: 1px solid var(--accent);
+        }
+        .controls {
+            display: flex;
+            gap: 10px;
+            margin-top: 15px;
+        }
+        button {
+            background: var(--surface);
+            border: 1px solid var(--border);
+            color: var(--accent);
+            padding: 10px 20px;
+            cursor: pointer;
+            border-radius: 4px;
+            font-weight: bold;
+            transition: all 0.2s;
+        }
+        button:hover {
+            background: #1f2937;
+            border-color: var(--accent);
+        }
+        button.primary {
+            background: var(--success);
+            color: white;
+            border: none;
+        }
+        button.primary:hover {
+            background: #2ea043;
+        }
+        #status {
+            margin-top: 10px;
+            font-size: 0.9em;
+            min-height: 1.2em;
+        }
+        .success { color: #3fb950; }
+        .error { color: #f85149; }
+        .info { color: #8b949e; }
+    </style>
+</head>
+<body>
+
+<div class="container">
+    <h2>DECODER TOOL</h2>
+    
+    <label for="input">Paste Code / Text Here:</label>
+    <textarea id="input" placeholder="Paste the python code or scrambled text here..."></textarea>
+
+    <div class="controls">
+        <button class="primary" onclick="magicDecode()">Auto Decode</button>
+        <button onclick="decodeRailFence()">Force Rail Fence (Simple)</button>
+        <button onclick="clearAll()">Clear</button>
+    </div>
+    <div id="status" class="info">Ready to decode.</div>
+
+    <label for="output">Result:</label>
+    <textarea id="output" readonly placeholder="Decoded output will appear here..."></textarea>
+    
+    <div class="controls">
+        <button onclick="copyOutput()">Copy Result</button>
+    </div>
+</div>
+
+<script>
+    // --- 1. Base32 Decoder Implementation ---
+    const base32Alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZ234567";
+    
+    function base32Decode(input) {
+        let bits = 0;
+        let value = 0;
+        let output = new Uint8Array(input.length * 5 / 8 | 0);
+        let index = 0;
+
+        input = input.toUpperCase().replace(/=+$/, ""); // Remove padding
+
+        for (let i = 0; i < input.length; i++) {
+            let val = base32Alphabet.indexOf(input[i]);
+            if (val === -1) continue; // Skip non-base32 chars
+
+            value = (value << 5) | val;
+            bits += 5;
+
+            if (bits >= 8) {
+                output[index++] = (value >>> (bits - 8)) & 0xFF;
+                bits -= 8;
+            }
+        }
+        return output.slice(0, index);
+    }
+
+    // --- 2. Zlib Decompression (using Browser Native API) ---
+    async function zlibDecompress(uint8Array) {
+        // Python's zlib.compress adds a 2-byte header (usually 0x78 0x9C).
+        // Browser DecompressionStream('deflate') expects raw DEFLATE (usually).
+        // We strip the first 2 bytes to make it compatible.
+        const sliced = uint8Array.slice(2); 
+        
+        try {
+            // Try standard deflate (RFC 1951)
+            const ds = new DecompressionStream('deflate');
+            const writer = ds.writable.getWriter();
+            writer.write(sliced);
+            writer.close();
+            const response = new Response(ds.readable);
+            return await response.text();
+        } catch (e) {
+            // Fallback: try raw stream without slicing (rare)
+            const ds = new DecompressionStream('deflate');
+            const writer = ds.writable.getWriter();
+            writer.write(uint8Array);
+            writer.close();
+            const response = new Response(ds.readable);
+            return await response.text();
+        }
+    }
+
+    // --- 3. Python Payload Extractor ---
+    async function decodePythonObfuscation(text) {
+        const status = document.getElementById('status');
+        
+        // 1. Regex to find the encoded string inside b'...'
+        // Looking for patterns like: b'...' or b"..."
+        const regex = /b['"]([A-Z2-7=]+)['"]/; 
+        // Note: The specific example uses Base32 chars which are A-Z, 2-7 and =.
+        
+        let match = text.match(regex);
+        let payload = "";
+
+        if (match) {
+            payload = match[1];
+        } else {
+            // If user pasted JUST the base32 string without python wrapper
+            // Check if it looks like base32
+            if (/^[A-Z2-7=]+$/i.test(text.trim())) {
+                payload = text.trim();
+            } else {
+                throw new Error("Could not find a valid Base32/Python payload.");
+            }
+        }
+
+        // 2. The Python script says: b32decode(__[::-1])
+        // So we must REVERSE the string first.
+        let reversed = payload.split('').reverse().join('');
+
+        // 3. Base32 Decode
+        let binaryData = base32Decode(reversed);
+
+        // 4. Zlib Decompress
+        let result = await zlibDecompress(binaryData);
+        return result;
+    }
+
+    // --- 4. Rail Fence Decoder (for the simple text) ---
+    function runRailFence(text, rails = 2) {
+        if (!text) return "";
+        // Clean newlines
+        text = text.replace(/(\r\n|\n|\r)/gm, "");
+        const len = text.length;
+        const matrix = [];
+        for (let i = 0; i < rails; i++) matrix.push(new Array(len).fill(null));
+
+        let row = 0;
+        let down = true;
+        // Mark spots
+        for (let col = 0; col < len; col++) {
+            matrix[row][col] = '*';
+            if (row === 0) down = true;
+            else if (row === rails - 1) down = false;
+            down ? row++ : row--;
+        }
+
+        // Fill spots
+        let index = 0;
+        for (let r = 0; r < rails; r++) {
+            for (let c = 0; c < len; c++) {
+                if (matrix[r][c] === '*' && index < len) {
+                    matrix[r][c] = text[index++];
+                }
+            }
+        }
+
+        // Read ZigZag
+        let result = '';
+        row = 0;
+        down = true;
+        for (let col = 0; col < len; col++) {
+            if (matrix[row][col]) result += matrix[row][col];
+            if (row === 0) down = true;
+            else if (row === rails - 1) down = false;
+            down ? row++ : row--;
+        }
+        return result;
+    }
+
+    // --- Main Logic ---
+    async function magicDecode() {
+        const input = document.getElementById('input').value;
+        const status = document.getElementById('status');
+        const output = document.getElementById('output');
+
+        if (!input.trim()) {
+            status.textContent = "Please paste something first.";
+            status.className = "error";
+            return;
+        }
+
+        status.textContent = "Attempting to decode...";
+        status.className = "info";
+
+        // Strategy: Try Python logic first (complex), if fails, try Rail Fence (simple)
+        try {
+            // Check if it looks like the python script (contains zlib, base64, lambda)
+            // or is a large block of text.
+            if (input.includes('zlib') || input.includes('base64') || input.length > 100) {
+                const result = await decodePythonObfuscation(input);
+                output.value = result;
+                status.textContent = "Successfully decoded Python obfuscation (Reverse -> B32 -> Zlib).";
+                status.className = "success";
+                return;
+            } else {
+                throw new Error("Not python code");
+            }
+        } catch (err) {
+            console.log("Python decode failed, trying Rail Fence:", err);
+            
+            // Fallback to Rail Fence (ZigZag) - Default 2 rails
+            const result = runRailFence(input, 2);
+            output.value = result;
+            status.textContent = "Decoded using Rail Fence Cipher (Depth 2).";
+            status.className = "success";
+        }
+    }
+
+    function decodeRailFence() {
+        const input = document.getElementById('input').value;
+        const result = runRailFence(input, 2);
+        document.getElementById('output').value = result;
+        document.getElementById('status').textContent = "Forced Rail Fence decode.";
+        document.getElementById('status').className = "info";
+    }
+
+    function copyOutput() {
+        const copyText = document.getElementById("output");
+        copyText.select();
+        document.execCommand("copy");
+        document.getElementById('status').textContent = "Result copied to clipboard!";
+        document.getElementById('status').className = "success";
+    }
+
+    function clearAll() {
+        document.getElementById('input').value = "";
+        document.getElementById('output').value = "";
+        document.getElementById('status').textContent = "Cleared.";
+        document.getElementById('status').className = "info";
+    }
+</script>
+
+</body>
+</html>
